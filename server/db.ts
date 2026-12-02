@@ -490,3 +490,52 @@ export function createCompanyWithStarterData(params: {
 
   return companyId;
 }
+
+export function ensureDefaultWorkspace() {
+  let user = db
+    .prepare(`SELECT id, email, full_name, role, created_at FROM users ORDER BY id ASC LIMIT 1`)
+    .get() as
+    | { id: number; email: string; full_name: string; role: 'admin' | 'accountant'; created_at: string }
+    | undefined;
+
+  if (!user) {
+    const res = db
+      .prepare(`INSERT INTO users (email, full_name, role, password_hash) VALUES (?, ?, 'admin', '')`)
+      .run('accounts@apexenterprises.in', 'CA Rajesh Sharma');
+    const userId = Number(res.lastInsertRowid);
+    user = db
+      .prepare(`SELECT id, email, full_name, role, created_at FROM users WHERE id = ?`)
+      .get(userId) as {
+      id: number;
+      email: string;
+      full_name: string;
+      role: 'admin' | 'accountant';
+      created_at: string;
+    };
+  }
+
+  const existingCompany = db
+    .prepare(`SELECT id FROM companies WHERE user_id = ? LIMIT 1`)
+    .get(user.id) as { id: number } | undefined;
+
+  if (!existingCompany) {
+    createCompanyWithStarterData({
+      userId: user.id,
+      name: 'M/S. Apex Enterprises',
+      gstin: '27AABCV8811K1ZN',
+      state: 'Maharashtra',
+      stateCode: '27',
+      tallyCompanyName: 'M/S. Apex Enterprises',
+      seedSampleData: true,
+    });
+  }
+
+  return {
+    id: user.id,
+    email: user.email,
+    fullName: user.full_name,
+    role: user.role,
+    createdAt: user.created_at,
+  };
+}
+

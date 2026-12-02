@@ -6,11 +6,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import ExcelJS from 'exceljs';
 import { createServer as createViteServer } from 'vite';
-import { db, UPLOADS_PATH, logAudit, createCompanyWithStarterData } from './server/db.ts';
+import { db, UPLOADS_PATH, logAudit, createCompanyWithStarterData, ensureDefaultWorkspace } from './server/db.ts';
 import {
-  hashPassword,
-  verifyPassword,
-  createSession,
   requireAuth,
   requireCompanyAccess,
   type AuthedRequest,
@@ -138,205 +135,17 @@ function formatVoucherRow(row: Record<string, unknown>): VoucherRecord {
   };
 }
 
-// ---------------- AUTH ROUTES ----------------
+// ---------------- DIRECT WORKSPACE BOOTSTRAP ----------------
 
-app.get('/api/auth/status', (req, res) => {
-  const countRow = db.prepare(`SELECT COUNT(*) as cnt FROM users`).get() as { cnt: number };
-  const needsSetup = countRow.cnt === 0;
-  const header = req.headers.authorization;
-  if (header && header.startsWith('Bearer ')) {
-    const token = header.slice('Bearer '.length).trim();
-    const row = db
-      .prepare(
-        `SELECT u.id, u.email, u.full_name, u.role, u.created_at, s.expires_at
-         FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?`
-      )
-      .get(token) as
-      | {
-          id: number;
-          email: string;
-          full_name: string;
-          role: 'admin' | 'accountant';
-          created_at: string;
-          expires_at: string;
-        }
-      | undefined;
-    if (row && new Date(row.expires_at).getTime() >= Date.now()) {
-      const companies = db
-        .prepare(`SELECT * FROM companies WHERE user_id = ? ORDER BY id ASC`)
-        .all(row.id) as Array<Record<string, unknown>>;
-      res.json({
-        needsSetup,
-        authenticated: true,
-        user: {
-          id: row.id,
-          email: row.email,
-          fullName: row.full_name,
-          role: row.role,
-          createdAt: row.created_at,
-        },
-        companies: companies.map(formatCompanyRow),
-      });
-      return;
-    }
-  }
-  res.json({ needsSetup, authenticated: false });
-});
-
-app.post('/api/auth/register', (req, res) => {
-  try {
-    const {
-      email,
-      fullName,
-      password,
-      companyName = 'M/S. Apex Enterprises',
-      companyGstin = '27AABCV8811K1ZN',
-      companyState = 'Maharashtra',
-      seedSampleData = true,
-    } = req.body || {};
-
-    if (!email || typeof email !== 'string' || !email.includes('@')) {
-      res.status(400).json({ error: 'Valid email address is required.' });
-      return;
-    }
-    if (!fullName || typeof fullName !== 'string' || fullName.trim().length < 2) {
-      res.status(400).json({ error: 'Full name is required.' });
-      return;
-    }
-    if (!password || typeof password !== 'string' || password.length < 6) {
-      res.status(400).json({ error: 'Password must be at least 6 characters.' });
-      return;
-    }
-
-    const cleanEmail = email.trim().toLowerCase();
-    const existing = db.prepare(`SELECT id FROM users WHERE email = ?`).get(cleanEmail);
-    if (existing) {
-      res.status(409).json({ error: 'An account with this email already exists.' });
-      return;
-    }
-
-    const totalUsers = (db.prepare(`SELECT COUNT(*) as cnt FROM users`).get() as { cnt: number }).cnt;
-    const role = totalUsers === 0 ? 'admin' : 'accountant';
-    const passwordHash = hashPassword(password);
-
-    const insertUser = db.prepare(
-      `INSERT INTO users (email, full_name, role, password_hash) VALUES (?, ?, ?, ?)`
-    );
-    const result = insertUser.run(cleanEmail, fullName.trim(), role, passwordHash);
-    const userId = Number(result.lastInsertRowid);
-
-    const stateCodeEntry = Object.entries(INDIAN_STATE_CODES).find(
-      ([, name]) => name.toLowerCase() === String(companyState).toLowerCase()
-    );
-    const stateCode =
-      companyGstin && /^\d{2}/.test(companyGstin)
-        ? companyGstin.slice(0, 2)
-        : stateCodeEntry?.[0] || '27';
-
-    const companyId = createCompanyWithStarterData({
-      userId,
-      name: String(companyName).trim() || 'M/S. Apex Enterprises',
-      gstin: String(companyGstin || '').trim(),
-      state: String(companyState || 'Maharashtra'),
-      stateCode,
-      tallyCompanyName: String(companyName).trim() || 'M/S. Apex Enterprises',
-      seedSampleData: Boolean(seedSampleData),
-    });
-
-    const token = createSession(userId);
-    const user = db
-      .prepare(`SELECT id, email, full_name, role, created_at FROM users WHERE id = ?`)
-      .get(userId) as { id: number; email: string; full_name: string; role: 'admin' | 'accountant'; created_at: string };
-    const companies = db
-      .prepare(`SELECT * FROM companies WHERE user_id = ? ORDER BY id ASC`)
-      .all(userId) as Array<Record<string, unknown>>;
-
-    logAudit({
-      companyId,
-      userId,
-      userEmail: cleanEmail,
-      action: 'USER_REGISTERED',
-      entityType: 'user',
-      entityId: userId,
-      details: { role, seededSampleData: Boolean(seedSampleData) },
-    });
-
-    res.status(201).json({
-      token,
-      user: {
-        id: user.id,
-        email: user.email,
-        fullName: user.full_name,
-        role: user.role,
-        createdAt: user.created_at,
-      },
-      companies: companies.map(formatCompanyRow),
-    });
-  } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
-  }
-});
-
-app.post('/api/auth/login', (req, res) => {
-  try {
-    const { email, password } = req.body || {};
-    if (!email || !password) {
-      res.status(400).json({ error: 'Email and password are required.' });
-      return;
-    }
-    const cleanEmail = String(email).trim().toLowerCase();
-    const userRow = db
-      .prepare(`SELECT * FROM users WHERE email = ?`)
-      .get(cleanEmail) as
-      | {
-          id: number;
-          email: string;
-          full_name: string;
-          role: 'admin' | 'accountant';
-          password_hash: string;
-          created_at: string;
-        }
-      | undefined;
-
-    if (!userRow || !verifyPassword(String(password), userRow.password_hash)) {
-      res.status(401).json({ error: 'Invalid email or password.' });
-      return;
-    }
-
-    const token = createSession(userRow.id);
-    const companies = db
-      .prepare(`SELECT * FROM companies WHERE user_id = ? ORDER BY id ASC`)
-      .all(userRow.id) as Array<Record<string, unknown>>;
-
-    logAudit({
-      userId: userRow.id,
-      userEmail: userRow.email,
-      action: 'USER_LOGIN',
-      entityType: 'session',
-      entityId: userRow.id,
-    });
-
-    res.json({
-      token,
-      user: {
-        id: userRow.id,
-        email: userRow.email,
-        fullName: userRow.full_name,
-        role: userRow.role,
-        createdAt: userRow.created_at,
-      },
-      companies: companies.map(formatCompanyRow),
-    });
-  } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
-  }
-});
-
-app.post('/api/auth/logout', requireAuth, (req: AuthedRequest, res) => {
-  if (req.authToken) {
-    db.prepare(`DELETE FROM sessions WHERE token = ?`).run(req.authToken);
-  }
-  res.json({ ok: true });
+app.get('/api/workspace', (_req, res) => {
+  const user = ensureDefaultWorkspace();
+  const companies = db
+    .prepare(`SELECT * FROM companies WHERE user_id = ? ORDER BY id ASC`)
+    .all(user.id) as Array<Record<string, unknown>>;
+  res.json({
+    user,
+    companies: companies.map(formatCompanyRow),
+  });
 });
 
 // ---------------- COMPANIES & MASTERS ----------------

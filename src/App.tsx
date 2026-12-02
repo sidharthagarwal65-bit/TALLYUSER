@@ -8,12 +8,10 @@ import {
   BellRing,
   Bot,
   Plug,
-  LogOut,
   Menu,
   X,
 } from 'lucide-react';
 import { api } from './lib/api';
-import { AuthView } from './components/AuthView';
 import { DashboardView } from './components/DashboardView';
 import { BillScannerView } from './components/BillScannerView';
 import { VouchersView } from './components/VouchersView';
@@ -47,7 +45,7 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ 
 
 export default function App() {
   const [booting, setBooting] = useState(true);
-  const [needsSetup, setNeedsSetup] = useState(false);
+  const [bootError, setBootError] = useState<string | null>(null);
   const [user, setUser] = useState<User | null>(null);
   const [companies, setCompanies] = useState<Company[]>([]);
   const [activeCompanyId, setActiveCompanyId] = useState<number | null>(null);
@@ -62,11 +60,13 @@ export default function App() {
 
   useEffect(() => {
     api
-      .request<{ needsSetup: boolean; authenticated: boolean }>('/api/auth/status')
+      .request<{ user: User; companies: Company[] }>('/api/workspace')
       .then((res) => {
-        setNeedsSetup(res.needsSetup);
+        setUser(res.user);
+        setCompanies(res.companies);
+        setActiveCompanyId(res.companies[0]?.id ?? null);
       })
-      .catch(console.error)
+      .catch((err) => setBootError((err as Error).message))
       .finally(() => setBooting(false));
   }, []);
 
@@ -96,31 +96,10 @@ export default function App() {
   }
 
   useEffect(() => {
-    if (user && activeCompany?.id) {
+    if (activeCompany?.id) {
       refreshWorkspaceData(activeCompany.id);
     }
-  }, [user?.id, activeCompany?.id]);
-
-  function handleAuthenticated(payload: { token: string; user: User; companies: Company[] }) {
-    api.setToken(payload.token);
-    setUser(payload.user);
-    setCompanies(payload.companies);
-    setActiveCompanyId(payload.companies[0]?.id ?? null);
-    setNeedsSetup(false);
-  }
-
-  async function handleLogout() {
-    try {
-      await api.request('/api/auth/logout', { method: 'POST' });
-    } catch {
-      // ignore
-    }
-    api.setToken(null);
-    setUser(null);
-    setCompanies([]);
-    setActiveCompanyId(null);
-    setSummary(null);
-  }
+  }, [activeCompany?.id]);
 
   if (booting) {
     return (
@@ -130,8 +109,22 @@ export default function App() {
     );
   }
 
-  if (!user || !activeCompany) {
-    return <AuthView needsSetup={needsSetup} onAuthenticated={handleAuthenticated} />;
+  if (bootError || !activeCompany) {
+    return (
+      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-6">
+        <div className="bg-white border border-slate-200 rounded-xl p-6 max-w-md w-full text-center space-y-3">
+          <p className="text-sm font-semibold text-slate-900">Unable to load workspace</p>
+          <p className="text-xs text-red-600">{bootError || 'No company initialized.'}</p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="px-4 py-2 text-xs font-medium bg-[#0B1F3A] text-white rounded-lg"
+          >
+            Retry
+          </button>
+        </div>
+      </div>
+    );
   }
 
   const activeTitle = NAV_ITEMS.find((n) => n.id === activeTab)?.label || 'Dashboard';
@@ -171,35 +164,29 @@ export default function App() {
           })}
         </nav>
 
-        <div className="p-4 border-t border-white/10 space-y-3">
-          <div className="flex items-center gap-3">
-            {!avatarFailed ? (
-              <img
-                src="/src/assets/images/ca_profile_avatar_1796218600594.jpg"
-                alt={user.fullName}
-                referrerPolicy="no-referrer"
-                onError={() => setAvatarFailed(true)}
-                className="w-9 h-9 rounded-full object-cover border border-white/20 shrink-0"
-              />
-            ) : (
-              <div className="w-9 h-9 rounded-full bg-[#163663] flex items-center justify-center text-xs font-semibold shrink-0">
-                {user.fullName.slice(0, 2).toUpperCase()}
+        {user && (
+          <div className="p-4 border-t border-white/10">
+            <div className="flex items-center gap-3">
+              {!avatarFailed ? (
+                <img
+                  src="/src/assets/images/ca_profile_avatar_1796218600594.jpg"
+                  alt={user.fullName}
+                  referrerPolicy="no-referrer"
+                  onError={() => setAvatarFailed(true)}
+                  className="w-9 h-9 rounded-full object-cover border border-white/20 shrink-0"
+                />
+              ) : (
+                <div className="w-9 h-9 rounded-full bg-[#163663] flex items-center justify-center text-xs font-semibold shrink-0">
+                  {user.fullName.slice(0, 2).toUpperCase()}
+                </div>
+              )}
+              <div className="min-w-0 flex-1">
+                <div className="text-xs font-semibold text-white truncate">{user.fullName}</div>
+                <div className="text-[11px] text-slate-300 truncate">{activeCompany.name}</div>
               </div>
-            )}
-            <div className="min-w-0 flex-1">
-              <div className="text-xs font-semibold text-white truncate">{user.fullName}</div>
-              <div className="text-[11px] text-slate-300 truncate">{user.email}</div>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="w-full py-2 px-3 rounded-lg bg-white/5 hover:bg-white/10 text-xs text-slate-200 flex items-center justify-center gap-2 transition-colors"
-          >
-            <LogOut className="w-3.5 h-3.5" />
-            <span>Sign Out</span>
-          </button>
-        </div>
+        )}
       </aside>
 
       {/* Mobile Drawer */}
@@ -237,16 +224,6 @@ export default function App() {
                 );
               })}
             </nav>
-            <div className="p-4 border-t border-white/10">
-              <button
-                type="button"
-                onClick={handleLogout}
-                className="w-full py-2 px-3 rounded-lg bg-white/5 text-xs text-slate-200 flex items-center justify-center gap-2"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                <span>Sign Out</span>
-              </button>
-            </div>
           </aside>
         </div>
       )}
